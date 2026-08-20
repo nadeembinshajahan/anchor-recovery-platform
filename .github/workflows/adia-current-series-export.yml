@@ -1,0 +1,147 @@
+name: adia-current-series-export
+
+on:
+  push:
+    branches:
+      - adia-data-export-20260821
+    paths:
+      - .github/workflows/adia-current-series-export.yml
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened]
+    paths:
+      - .github/workflows/adia-current-series-export.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone current real-time public data mirror
+        shell: bash
+        run: |
+          set -euxo pipefail
+          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 https://github.com/adityakm24/crunchdao.git current-adia
+          cd current-adia
+          git lfs install --local
+          git lfs pull --include='Dataset/X_train.parquet,Dataset/y_train_index.parquet' --exclude=''
+          ls -lh Dataset/X_train.parquet Dataset/y_train_index.parquet
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install conversion runtime
+        run: python -m pip install --quiet numpy pandas pyarrow
+
+      - name: Materialize compact exact series arrays
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p adia-current-series
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+
+          x_path = Path('current-adia/Dataset/X_train.parquet')
+          y_path = Path('current-adia/Dataset/y_train_index.parquet')
+          out = Path('adia-current-series')
+
+          x = pd.read_parquet(x_path, columns=['value', 'period'])
+          idx = pd.read_parquet(y_path)
+          tau_map = idx['tau_index'].to_dict()
+
+          values_parts = []
+          historical_lengths = []
+          online_lengths = []
+          series_ids = []
+          tau_index = []
+          offsets = [0]
+
+          for sid, sub in x.groupby(level='id', sort=True):
+              vals = sub['value'].to_numpy(dtype=np.float32, copy=False)
+              period = sub['period'].to_numpy()
+              hist = vals[period == 1]
+              online = vals[period == 2]
+              combined = np.concatenate((hist, online)).astype(np.float32, copy=False)
+              values_parts.append(combined)
+              historical_lengths.append(len(hist))
+              online_lengths.append(len(online))
+              series_ids.append(int(sid))
+              raw_tau = tau_map.get(sid, -1)
+              tau_index.append(-1 if raw_tau is None or raw_tau < 0 else int(raw_tau))
+              offsets.append(offsets[-1] + len(combined))
+
+          values = np.concatenate(values_parts).astype(np.float32, copy=False)
+          series_ids = np.asarray(series_ids, dtype=np.int64)
+          historical_lengths = np.asarray(historical_lengths, dtype=np.int32)
+          online_lengths = np.asarray(online_lengths, dtype=np.int32)
+          offsets = np.asarray(offsets, dtype=np.int64)
+          tau_index = np.asarray(tau_index, dtype=np.int32)
+
+          if len(series_ids) != 10_000 or not np.array_equal(series_ids, np.arange(10_000, dtype=np.int64)):
+              raise RuntimeError(f'unexpected IDs: rows={len(series_ids)} first={series_ids[:5]} last={series_ids[-5:]}')
+
+          max_online = int(online_lengths.max())
+          labels = np.full((10_000, max_online), -1, dtype=np.int8)
+          for sid, (length, tau) in enumerate(zip(online_lengths, tau_index)):
+              labels[sid, :int(length)] = 0
+              if int(tau) >= 0:
+                  labels[sid, int(tau):int(length)] = 1
+
+          arrays = {
+              'values.npy': values,
+              'series_ids.npy': series_ids,
+              'historical_lengths.npy': historical_lengths,
+              'online_lengths.npy': online_lengths,
+              'offsets.npy': offsets,
+              'tau_index.npy': tau_index,
+              'labels.npy': labels,
+          }
+          for name, arr in arrays.items():
+              np.save(out / name, arr)
+
+          def sha256(path: Path):
+              h = hashlib.sha256()
+              with path.open('rb') as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b''):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          manifest = {
+              'schema': 'adia_current_series.v1',
+              'n_series': 10_000,
+              'max_online_length': max_online,
+              'positive_series': int(np.sum(tau_index >= 0)),
+              'total_values': int(values.size),
+              'arrays': {},
+          }
+          for path in sorted(out.glob('*.npy')):
+              arr = np.load(path, mmap_mode='r')
+              manifest['arrays'][path.name] = {
+                  'shape': list(arr.shape), 'dtype': str(arr.dtype),
+                  'bytes': path.stat().st_size, 'sha256': sha256(path),
+              }
+          (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          print(json.dumps(manifest, indent=2))
+          PY
+          find adia-current-series -type f -printf '%p\t%s bytes\n' | sort
+
+      - name: Upload exact current-series bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: adia-current-series
+          path: adia-current-series/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
