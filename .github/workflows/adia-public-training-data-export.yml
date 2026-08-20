@@ -1,0 +1,50 @@
+name: adia-public-training-data-export
+
+on:
+  push:
+    branches:
+      - adia-data-export-20260821
+    paths:
+      - .github/workflows/adia-public-training-data-export.yml
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened]
+    paths:
+      - .github/workflows/adia-public-training-data-export.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone public ADIA data mirror
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/gsoisson/adia-structural-break.git public-adia
+          mkdir -p adia-training-data
+          cp public-adia/data/X_train.part1.parquet adia-training-data/
+          cp public-adia/data/X_train.part2.parquet adia-training-data/
+          cp public-adia/data/X_train.part3.parquet adia-training-data/
+          cp public-adia/data/y_train.parquet adia-training-data/
+          curl --fail --location --retry 5 \
+            https://raw.githubusercontent.com/adityakm24/crunchdao/a16695290900b741153f6d6791ced851e46c77d8/reports/series_summary.csv \
+            --output adia-training-data/series_summary.csv
+          sha256sum adia-training-data/* | tee adia-training-data/SHA256SUMS.txt
+          ls -lh adia-training-data/
+
+      - name: Upload official training-data mirror
+        uses: actions/upload-artifact@v4
+        with:
+          name: adia-public-training-data
+          path: adia-training-data/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
