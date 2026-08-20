@@ -1,0 +1,102 @@
+name: adia-exact-label-export
+
+on:
+  push:
+    branches:
+      - adia-label-export-20260821
+    paths:
+      - .github/workflows/adia-exact-label-export.yml
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened]
+    paths:
+      - .github/workflows/adia-exact-label-export.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download public official-series summary and build exact labels
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -m pip install --quiet numpy pandas
+          mkdir -p adia-label-bundle
+          curl --fail --location --retry 5 \
+            'https://raw.githubusercontent.com/adityakm24/crunchdao/a16695290900b741153f6d6791ced851e46c77d8/reports/series_summary.csv' \
+            --output adia-label-bundle/series_summary.csv
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+
+          root = Path('adia-label-bundle')
+          frame = pd.read_csv(root / 'series_summary.csv')
+          required = {'id', 'n_online', 'tau_index'}
+          missing = required.difference(frame.columns)
+          if missing:
+              raise RuntimeError(f'missing columns: {sorted(missing)}')
+          frame = frame.sort_values('id').reset_index(drop=True)
+          ids = frame['id'].to_numpy(np.int64)
+          if len(frame) != 10_000 or not np.array_equal(ids, np.arange(10_000, dtype=np.int64)):
+              raise RuntimeError(f'unexpected series IDs: rows={len(frame)} first={ids[:5]} last={ids[-5:]}')
+          lengths = frame['n_online'].to_numpy(np.int32)
+          tau = frame['tau_index'].fillna(-1).to_numpy(np.int32)
+          max_len = int(lengths.max())
+          labels = np.full((10_000, max_len), -1, dtype=np.int8)
+          for sid, (length, change) in enumerate(zip(lengths, tau)):
+              labels[sid, :int(length)] = 0
+              if int(change) >= 0:
+                  labels[sid, int(change):int(length)] = 1
+          np.save(root / 'series_ids.npy', ids)
+          np.save(root / 'online_lengths.npy', lengths)
+          np.save(root / 'tau_index.npy', tau)
+          np.save(root / 'labels.npy', labels)
+
+          def sha256(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open('rb') as handle:
+                  for chunk in iter(lambda: handle.read(1 << 20), b''):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          manifest = {
+              'schema': 'adia_exact_labels.v1',
+              'rows': int(len(frame)),
+              'max_online_length': max_len,
+              'positive_series': int(np.sum(tau >= 0)),
+              'files': {},
+          }
+          for path in sorted(root.iterdir()):
+              if path.is_file():
+                  item = {'bytes': path.stat().st_size, 'sha256': sha256(path)}
+                  if path.suffix == '.npy':
+                      arr = np.load(path, mmap_mode='r')
+                      item.update({'shape': list(arr.shape), 'dtype': str(arr.dtype)})
+                  manifest['files'][path.name] = item
+          (root / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Upload exact label bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: adia-exact-label-bundle
+          path: adia-label-bundle/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
